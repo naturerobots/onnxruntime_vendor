@@ -19,17 +19,14 @@ if(DEFINED AMENT_VENDOR_POLICY AND (AMENT_VENDOR_POLICY STREQUAL "NEVER_VENDOR" 
   return()
 endif()
 
-include(FetchContent)
-
 set(ORT_VERSION "1.24.3")
-set(ORT_DOWNLOAD_URL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}")
 
 # Detect system and architecture for appropriate asset selection (ROS 2 distro platforms)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
-    set(ORT_ASSET_NAME "onnxruntime-linux-aarch64-${ORT_VERSION}.tgz")
+    set(ORT_NUGET_RID "linux-arm64")
   elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    set(ORT_ASSET_NAME "onnxruntime-linux-x64-${ORT_VERSION}.tgz")
+    set(ORT_NUGET_RID "linux-x64")
   else()
     message(FATAL_ERROR "Unsupported Linux architecture: ${CMAKE_SYSTEM_PROCESSOR}")
   endif()
@@ -41,27 +38,54 @@ else()
   message(FATAL_ERROR "Unsupported operating system: ${CMAKE_SYSTEM_NAME}")
 endif()
 
-set(ORT_ASSET_URL "${ORT_DOWNLOAD_URL}/${ORT_ASSET_NAME}")
+# microsoft/onnxruntime's GitHub repo (and its release binaries) disappeared
+# from GitHub industry-wide around Nov 2026 (see
+# https://github.com/onnx/onnx/issues/8842) - fetch the same official binary
+# from Microsoft's NuGet package instead, which is unaffected. Its internal
+# layout differs from the old release .tgz (build/native/include/,
+# runtimes/<rid>/native/*.so with no SONAME-versioned filename), so it's
+# reconstructed below into the include/ + lib/ shape this file expects.
+set(ORT_NUGET_PACKAGE "microsoft.ml.onnxruntime")
+set(ORT_NUGET_URL "https://api.nuget.org/v3-flatcontainer/${ORT_NUGET_PACKAGE}/${ORT_VERSION}/${ORT_NUGET_PACKAGE}.${ORT_VERSION}.nupkg")
+set(ORT_NUGET_PKG "${CMAKE_BINARY_DIR}/${ORT_NUGET_PACKAGE}.${ORT_VERSION}.nupkg")
 
-message(STATUS "Downloading ONNX Runtime prebuilt binary: ${ORT_ASSET_NAME}")
+message(STATUS "Downloading ONNX Runtime from NuGet (${ORT_NUGET_RID}): ${ORT_NUGET_URL}")
 
-if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
-  set(_onnxruntime_timestamp DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+if(NOT EXISTS "${ORT_NUGET_PKG}")
+  file(DOWNLOAD "${ORT_NUGET_URL}" "${ORT_NUGET_PKG}"
+    # TODO: pin EXPECTED_HASH SHA256=<known_sha256> once confirmed - the NuGet
+    # build is not byte-identical to the old GitHub tarball, so no old hash applies.
+    STATUS _ort_download_status
+  )
+  list(GET _ort_download_status 0 _ort_download_code)
+  if(NOT _ort_download_code EQUAL 0)
+    file(REMOVE "${ORT_NUGET_PKG}")
+    list(GET _ort_download_status 1 _ort_download_message)
+    message(FATAL_ERROR "Failed downloading ONNX Runtime from NuGet: ${_ort_download_message}")
+  endif()
 endif()
-
-FetchContent_Declare(
-  onnxruntime_binary
-  URL "${ORT_ASSET_URL}"
-  # TODO: optionally add URL_HASH SHA256=<known_sha256>
-  ${_onnxruntime_timestamp}
-)
-FetchContent_MakeAvailable(onnxruntime_binary)
 
 # Copy to a stable, version-named directory so cmake_install.cmake does not
 # reference FetchContent _deps/ path (e.g. for Debian packaging).
 set(ONNXRUNTIME_ROOT_DIR "${CMAKE_BINARY_DIR}/onnxruntime_prebuilt_${ORT_VERSION}")
 if(NOT EXISTS "${ONNXRUNTIME_ROOT_DIR}")
-  file(COPY "${onnxruntime_binary_SOURCE_DIR}/" DESTINATION "${ONNXRUNTIME_ROOT_DIR}")
+  set(_ort_extract_dir "${CMAKE_BINARY_DIR}/onnxruntime_nupkg_${ORT_VERSION}")
+  file(ARCHIVE_EXTRACT
+    INPUT "${ORT_NUGET_PKG}"
+    DESTINATION "${_ort_extract_dir}"
+    PATTERNS "build/native/include/*" "runtimes/${ORT_NUGET_RID}/native/*"
+  )
+  file(MAKE_DIRECTORY "${ONNXRUNTIME_ROOT_DIR}/include" "${ONNXRUNTIME_ROOT_DIR}/lib")
+  file(COPY "${_ort_extract_dir}/build/native/include/" DESTINATION "${ONNXRUNTIME_ROOT_DIR}/include")
+  file(COPY "${_ort_extract_dir}/runtimes/${ORT_NUGET_RID}/native/" DESTINATION "${ONNXRUNTIME_ROOT_DIR}/lib")
+  # NuGet's library has no SONAME-versioned filename/symlinks, unlike the old
+  # release tarball - recreate the libonnxruntime.so -> .so.1 -> .so.<ver>
+  # chain that downstream linking/dlopen expects.
+  if(EXISTS "${ONNXRUNTIME_ROOT_DIR}/lib/libonnxruntime.so" AND NOT IS_SYMLINK "${ONNXRUNTIME_ROOT_DIR}/lib/libonnxruntime.so")
+    file(RENAME "${ONNXRUNTIME_ROOT_DIR}/lib/libonnxruntime.so" "${ONNXRUNTIME_ROOT_DIR}/lib/libonnxruntime.so.${ORT_VERSION}")
+    file(CREATE_LINK "libonnxruntime.so.${ORT_VERSION}" "${ONNXRUNTIME_ROOT_DIR}/lib/libonnxruntime.so.1" SYMBOLIC)
+    file(CREATE_LINK "libonnxruntime.so.1" "${ONNXRUNTIME_ROOT_DIR}/lib/libonnxruntime.so" SYMBOLIC)
+  endif()
 endif()
 
 install(DIRECTORY "${ONNXRUNTIME_ROOT_DIR}/include/"
